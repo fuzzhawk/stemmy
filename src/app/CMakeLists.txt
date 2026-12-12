@@ -27,3 +27,7 @@ target_link_libraries(stemmy PRIVATE stemmy_engine stemmy_ui
 if(NOT MSVC)
     target_link_options(stemmy PRIVATE -municode)
 endif()
+if(MSVC)
+    # The manifest is embedded by stemmy.rc; stop the linker adding its own.
+    target_link_options(stemmy PRIVATE /MANIFEST:NO)
+endif()

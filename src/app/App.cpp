@@ -275,7 +275,9 @@ void App::timeline(const Rect& r) {
     const float plotW = r.width - gutter_;
     // Navigation: wheel scrolls, Ctrl+wheel zooms around the pointer.
     const auto& in = ui_.input();
-    if (ui_.hovering(r) && in.wheel != 0 && !ui_.popupOpen(ui_.currentPopup())) {
+    // Over the lanes the wheel scrolls them vertically, unless Ctrl is held.
+    const bool overLanes = in.mousePosition.y >= lanesTop_;
+    if (ui_.hovering(r) && in.wheel != 0 && !ui_.popupOpen(ui_.currentPopup()) && (in.ctrl || !overLanes)) {
         if (in.ctrl) {
             const double at = xToTime(in.mousePosition.x);
             secondsPerPixel_ = std::clamp(secondsPerPixel_ * std::pow(0.85, in.wheel), 0.0005, dur / plotW * 1.05);
@@ -389,12 +391,12 @@ void App::timeline(const Rect& r) {
     } else {
         // Waveform overview until analysis has produced the spectrogram.
         const float mid = spec.y + spec.height / 2;
-        const std::vector<float> m = mix_->mono();
+        const double hop = double(kOverviewHop) / mix_->sampleRate;
         for (float x = 0; x < spec.width; x += 1) {
-            const size_t a = static_cast<size_t>(std::max(0.0, (viewStart_ + x * secondsPerPixel_) * mix_->sampleRate));
-            const size_t b = std::min(m.size(), static_cast<size_t>((viewStart_ + (x + 1) * secondsPerPixel_) * mix_->sampleRate));
+            const size_t a = static_cast<size_t>(std::max(0.0, (viewStart_ + x * secondsPerPixel_) / hop));
+            const size_t b = std::min(overviewMin_.size(), static_cast<size_t>((viewStart_ + (x + 1) * secondsPerPixel_) / hop) + 1);
             float lo = 0, hi = 0;
-            for (size_t i = a; i < b; i += std::max<size_t>(1, (b - a) / 64)) { lo = std::min(lo, m[i]); hi = std::max(hi, m[i]); }
+            for (size_t i = a; i < b; ++i) { lo = std::min(lo, overviewMin_[i]); hi = std::max(hi, overviewMax_[i]); }
             ui_.draw().addLine({ spec.x + x, mid - hi * spec.height / 2 }, { spec.x + x, mid - lo * spec.height / 2 + 1 }, t.accentDim);
         }
         ui_.label(Rect{ spec.x, spec.y, spec.width, t.scaled(24) }, "  run Analyse to see the spectrogram, instruments, sections and events", t.textDim, t.fontSmall);
@@ -404,7 +406,8 @@ void App::timeline(const Rect& r) {
 
     // Lanes.
     const Rect lanes{ r.x, y, r.width, r.bottom() - y };
-    Rect c = ui_.beginScroll(ui_.id("lanes"), lanes, lanesH + t.scaled(200));
+    lanesTop_ = y;
+    Rect c = ui_.beginScroll(ui_.id("lanes"), lanes, laneContent_ + t.scaled(8));
     float ly = c.y;
     auto laneLabel = [&](float yy, float h, const std::string& s, const Colour& col) {
         ui_.draw().addRectFilled(Rect{ r.x + 4, yy + h / 2 - 3, 6, 6 }, col, 3.0f);
@@ -494,6 +497,7 @@ void App::timeline(const Rect& r) {
             ly += h;
         }
     }
+    laneContent_ = ly - c.y;
     ui_.endScroll();
 
     // Playhead.
@@ -909,6 +913,17 @@ void App::openFile(const std::string& path) {
         path_ = path;
         original_ = orig;
         mix_ = mix;
+        overviewMin_.clear();
+        overviewMax_.clear();
+        {
+            const std::vector<float> m = mix_->mono();
+            for (size_t a = 0; a < m.size(); a += kOverviewHop) {
+                float lo = 0, hi = 0;
+                for (size_t i = a; i < std::min(m.size(), a + kOverviewHop); ++i) { lo = std::min(lo, m[i]); hi = std::max(hi, m[i]); }
+                overviewMin_.push_back(lo);
+                overviewMax_.push_back(hi);
+            }
+        }
         analysed_ = false;
         analysis_ = AnalysisResult{};
         raw_.reset();

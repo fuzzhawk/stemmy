@@ -96,6 +96,8 @@ private:
     std::string path_;
     std::shared_ptr<Audio> original_;
     std::shared_ptr<Audio> mix_;          // stereo, 44.1 kHz
+    std::vector<float> overviewMin_, overviewMax_;   // 1 value per kOverviewHop samples
+    static constexpr int kOverviewHop = 256;
     AnalysisResult analysis_;
     bool analysed_ = false;
     std::string analysisNote_;
@@ -137,6 +139,8 @@ private:
     double secondsPerPixel_ = 0.05;
     Rect timelineArea_{};
     float gutter_ = 140.0f;
+    float lanesTop_ = 1e9f;        // last frame's, to route the mouse wheel
+    float laneContent_ = 0.0f;
     acm::gfx::TextureId spectrumTexture_ = 0;
     int spectrumColumns_ = 0;
     std::string expandedStem_ = "vocals";
