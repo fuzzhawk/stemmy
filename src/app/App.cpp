@@ -1017,8 +1017,9 @@ void App::startSeparation() {
         monitorOriginal_ = false;
         refreshPlayback();
         std::string fallback;
-        for (const auto& n : raw_->loadNotes) if (n.find("(GPU:") != std::string::npos) fallback = n;
-        if (!fallback.empty()) ui_.notify("GPU not used - " + fallback, theme().warning, 12.0f);
+        for (const auto& n : raw_->loadNotes) if (n.find(": CPU - ") != std::string::npos) fallback = n;
+        if (fallback.size() > 180) fallback = fallback.substr(0, 177) + "...";
+        if (!fallback.empty()) ui_.notify("GPU not used: " + fallback + "  (details: stemmy-cli selftest)", theme().warning, 12.0f);
         else ui_.notify("separated on " + raw_->deviceNote + " - tweak freely, the models will not re-run", theme().success, 6.0f);
     });
 }

@@ -302,6 +302,7 @@ void saveVerdictsLocked() {
     JsonWriter w;
     w.beginObject();
     for (const auto& [key, g] : verdicts) {
+        if (g.config < 0 && g.error < 0) continue;   // never ran: not a verdict
         w.key(key).beginObject();
         w.field("config", g.config).field("error", g.error).field("reason", g.reason);
         w.endObject();
@@ -418,11 +419,19 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
                         verdict.reason = candidates[i].label() + ": " + e.what();
                     }
                 }
-                if (verdict.config < 0 && candidates.size() > 1)
-                    verdict.reason = "no GPU configuration matched the CPU; last: " + verdict.reason;
+                if (verdict.config < 0) {
+                    // Strip ONNX Runtime's trailing newlines from the reason.
+                    while (!verdict.reason.empty() && (verdict.reason.back() == '\n' || verdict.reason.back() == '\r'))
+                        verdict.reason.pop_back();
+                    if (verdict.error >= 0) verdict.reason = "no GPU setting matched the CPU (" + verdict.reason + ")";
+                    else verdict.reason = "the GPU could not start (" + verdict.reason + ")";
+                }
                 std::lock_guard<std::mutex> lock(verdictMutex);
                 verdicts[key] = verdict;
-                saveVerdictsLocked();
+                // Only a real comparison goes to disk: a GPU that merely could
+                // not start (memory taken by another program, say) is tried
+                // again next time.
+                if (verdict.error >= 0) saveVerdictsLocked();
             }
         }
         if (verdict.config >= 0) {
@@ -431,7 +440,7 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
                 impl_->session = checked ? std::move(checked) : makeSession(info.file, &cfg);
                 onGpu_ = true;
                 deviceLabel_ = std::string("GPU (") + (cfg.cuda ? "CUDA" : "DirectML") + ")";
-                note_ = info.name + ": GPU, " + cfg.label();
+                note_ = fileStem(info.file) + ": GPU, " + cfg.label();
                 if (verdict.error >= 0) note_ += ", verified against CPU";
                 return true;
             } catch (const std::exception& e) {
@@ -443,7 +452,7 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
     }
     try {
         impl_->session = makeSession(info.file, nullptr);
-        note_ = info.name + ": CPU" + (gpuError.empty() ? std::string() : " (GPU: " + gpuError + ")");
+        note_ = fileStem(info.file) + ": CPU" + (gpuError.empty() ? std::string() : " - " + gpuError);
         return true;
     } catch (const std::exception& e) {
         if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
