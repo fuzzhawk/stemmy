@@ -1,0 +1,6 @@
+build/
+deps/
+models/
+dist/
+*.onnx
+__pycache__/

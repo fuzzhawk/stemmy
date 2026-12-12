@@ -1,0 +1,176 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: >-
+          Publish a release with this tag (e.g. v0.1.0). Leave empty to just build.
+        required: false
+        default: ""
+
+env:
+  ORT_VERSION: "1.22.0"
+  DIRECTML_VERSION: "1.15.4"
+
+jobs:
+  # -------------------------------------------------------------------------
+  # The model pack: Demucs networks exported to ONNX. Slow (it downloads the
+  # PyTorch weights and traces five networks), so it is cached on the export
+  # script's hash and only rebuilt when the script changes.
+  # -------------------------------------------------------------------------
+  models:
+    name: models (onnx export)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the model pack
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ hashFiles('tools/export_models.py', 'tools/requirements.txt') }}
+
+      - uses: actions/setup-python@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Export
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          pip install -r tools/requirements.txt
+          python tools/export_models.py --out models --models htdemucs_6s,htdemucs_ft
+          python tools/export_models.py --out models/test --random-test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stemmy-models
+          path: models
+          if-no-files-found: error
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # The shipping build: MSVC, ONNX Runtime with DirectML for the GPU.
+  # -------------------------------------------------------------------------
+  windows:
+    name: windows (msvc)
+    runs-on: windows-latest
+    needs: models
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: stemmy-models
+          path: models
+
+      - name: Fetch ONNX Runtime (DirectML) and DirectML
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force deps | Out-Null
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/$env:ORT_VERSION/microsoft.ml.onnxruntime.directml.$env:ORT_VERSION.nupkg" -OutFile deps/ort.zip
+          Expand-Archive deps/ort.zip deps/ort
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/$env:DIRECTML_VERSION/microsoft.ai.directml.$env:DIRECTML_VERSION.nupkg" -OutFile deps/dml.zip
+          Expand-Archive deps/dml.zip deps/dml
+
+      - name: Configure
+        run: >
+          cmake -B build -A x64
+          -DONNXRUNTIME_ROOT=${{ github.workspace }}/deps/ort
+          -DSTEMMY_TEST_MODELS=${{ github.workspace }}/models/test
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Stage runtime DLLs beside the binaries
+        shell: pwsh
+        run: |
+          Copy-Item deps/ort/runtimes/win-x64/native/*.dll build/bin/
+          Copy-Item deps/dml/bin/x64-win/DirectML.dll build/bin/
+
+      - name: Test
+        working-directory: build
+        run: ctest -C Release --output-on-failure
+
+      - name: Assemble the distribution
+        shell: pwsh
+        run: |
+          $dist = "dist/stemmy"
+          New-Item -ItemType Directory -Force $dist, "$dist/models", "$dist/docs" | Out-Null
+          Copy-Item build/bin/stemmy.exe, build/bin/stemmy-cli.exe $dist
+          Copy-Item build/bin/onnxruntime.dll, build/bin/onnxruntime_providers_shared.dll, build/bin/DirectML.dll $dist
+          Copy-Item models/*.onnx, models/manifest.json "$dist/models"
+          Copy-Item README.md, LICENSE $dist -ErrorAction SilentlyContinue
+          Copy-Item docs/* "$dist/docs" -Recurse
+          Get-ChildItem -Recurse $dist | Format-Table FullName, Length
+
+      - name: Smoke test the shipped CLI on real models
+        shell: pwsh
+        run: |
+          # Ten seconds of noise and tones: proves the bundled models load and
+          # run end to end from the distribution folder, on the CPU (CI has no GPU).
+          python -c "import wave,struct,math,random; w=wave.open('smoke.wav','wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b''.join(struct.pack('<hh',*(int(8000*math.sin(i*0.05)+random.randint(-800,800)),)*2) for i in range(441000))); w.close()"
+          dist/stemmy/stemmy-cli.exe separate smoke.wav -o smoke_out --quality draft --cpu
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem smoke_out
+
+      - name: Package
+        shell: pwsh
+        run: |
+          # Over 2 GB is not allowed in a release asset; the zip of five
+          # networks and the app is well under that.
+          Compress-Archive -Path dist/stemmy/* -DestinationPath stemmy-windows-x64.zip -CompressionLevel Optimal
+          Get-Item stemmy-windows-x64.zip | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stemmy-windows-x64
+          path: stemmy-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: >-
+          startsWith(github.ref, 'refs/tags/v')
+          || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: stemmy ${{ inputs.release_tag || github.ref_name }}
+          files: stemmy-windows-x64.zip
+          generate_release_notes: true
+
+  # -------------------------------------------------------------------------
+  # Engine tests on Linux, including the C++/PyTorch parity check on a
+  # randomly initialised network (no weight download needed).
+  # -------------------------------------------------------------------------
+  linux:
+    name: engine tests (linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          curl -sL https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz | tar xz
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          pip install -r tools/requirements.txt
+          python tools/export_models.py --out testmodels --random-test
+      - name: Build and test
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DONNXRUNTIME_ROOT=$PWD/onnxruntime-linux-x64-${ORT_VERSION} \
+            -DSTEMMY_TEST_MODELS=$PWD/testmodels
+          cmake --build build
+          cd build && ctest --output-on-failure
