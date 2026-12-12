@@ -19,9 +19,11 @@ option(STEMMY_BUILD_APP   "Build the Windows GUI (Windows only)" ${WIN32})
 
 # ONNX Runtime: point ONNXRUNTIME_ROOT at an unpacked release or NuGet package
 # (the directory holding include/ and lib/, or build/native + runtimes/).
-# On Windows the DirectML package is expected, which is what drives the GPU.
+# On Windows only the headers are used: onnxruntime.dll is loaded at run time
+# (the DirectML build beside the exe, or the CUDA build from cuda\), so the
+# same executables drive either GPU path. See src/engine/OrtRuntime.h.
 set(ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime package root")
-option(STEMMY_DIRECTML "Use the DirectML execution provider" ${WIN32})
+option(STEMMY_DIRECTML "Build the GPU paths (DirectML / CUDA runtimes)" ${WIN32})
 
 find_path(ORT_INCLUDE_DIR onnxruntime_cxx_api.h
     PATHS ${ONNXRUNTIME_ROOT}/include ${ONNXRUNTIME_ROOT}/build/native/include
@@ -29,7 +31,10 @@ find_path(ORT_INCLUDE_DIR onnxruntime_cxx_api.h
 find_library(ORT_LIBRARY NAMES onnxruntime onnxruntime.lib
     PATHS ${ONNXRUNTIME_ROOT}/lib ${ONNXRUNTIME_ROOT}/runtimes/win-x64/native
     NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
-if(NOT ORT_INCLUDE_DIR OR NOT ORT_LIBRARY)
+if(WIN32)
+    set(ORT_LIBRARY "")
+endif()
+if(NOT ORT_INCLUDE_DIR OR (NOT WIN32 AND NOT ORT_LIBRARY))
     message(FATAL_ERROR "ONNX Runtime not found; set ONNXRUNTIME_ROOT (see docs/BUILDING.md)")
 endif()
 
@@ -62,9 +67,12 @@ add_library(stemmy_engine STATIC
     src/engine/Layers.cpp
     src/engine/Midi.cpp
     src/engine/Project.cpp
+    src/engine/OrtRuntime.cpp
 )
 target_include_directories(stemmy_engine PUBLIC src ${ORT_INCLUDE_DIR})
 target_link_libraries(stemmy_engine PUBLIC stemmy_flags ${ORT_LIBRARY})
+# The ORT C++ wrapper is initialised by OrtRuntime once the DLL is chosen.
+target_compile_definitions(stemmy_engine PUBLIC ORT_API_MANUAL_INIT)
 if(MINGW)
     # onnxruntime_c_api.h spells the calling convention the MSVC way, which
     # only some mingw headers define.

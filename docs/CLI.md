@@ -30,3 +30,16 @@ stemmy-cli extract song.wav -o out --region 0:10:2000:4000
 
 `--from <stem>` separates first (six stems) and works on that stem.
 When the input is a folder, every audio file in it is processed.
+
+## GPU check
+
+```bat
+stemmy-cli selftest
+```
+
+Prints which ONNX Runtime loaded (CUDA add-on or DirectML) and, for every
+network, the CPU time and each GPU configuration's time and error against the
+CPU. Errors below 2e-2 are fine; anything marked WRONG is not used. Running
+it also clears the remembered GPU verdicts, so the app checks again on its
+next start. `--cpu` and `--gpu` on `separate` force a device; `set
+STEMMY_ORT=directml` (or `cuda`) forces a runtime.

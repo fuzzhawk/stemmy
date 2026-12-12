@@ -115,7 +115,7 @@ bool runModels(const Audio& input, const std::vector<ModelInfo>& models,
         DemucsNetwork net;
         progress(p * span, "loading " + plan[p].model->name);
         if (!net.load(*plan[p].model, device, err)) return false;
-        devices.insert(net.onGpu() ? "GPU (DirectML)" : "CPU");
+        devices.insert(net.deviceLabel());
         out.loadNotes.push_back(net.note());
         std::vector<Audio> res;
         if (!applyNetwork(net, mix, opt, res, progress, p * span, span, err)) return false;

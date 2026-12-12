@@ -39,6 +39,14 @@ bool fileExists(const std::string& p) {
     std::error_code ec;
     return fs::exists(toPath(p), ec);
 }
+std::string fileSignature(const std::string& p) {
+    std::error_code ec;
+    const auto size = fs::file_size(toPath(p), ec);
+    if (ec) return {};
+    const auto time = fs::last_write_time(toPath(p), ec);
+    if (ec) return {};
+    return std::to_string(size) + "@" + std::to_string(time.time_since_epoch().count());
+}
 std::string joinPath(const std::string& a, const std::string& b) {
     if (a.empty()) return b;
     return fromPath(toPath(a) / toPath(b));

@@ -16,6 +16,13 @@ on:
 env:
   ORT_VERSION: "1.22.0"
   DIRECTML_VERSION: "1.15.4"
+  # NVIDIA's redistributable CUDA 12 / cuDNN 9 libraries for the CUDA add-on,
+  # taken from their PyPI wheels (Windows x64 DLLs).
+  NV_WHEELS: >-
+    nvidia-cuda-runtime-cu12==12.8.90
+    nvidia-cublas-cu12==12.8.4.1
+    nvidia-cufft-cu12==11.3.3.83
+    nvidia-cudnn-cu12==9.8.0.87
 
 jobs:
   # -------------------------------------------------------------------------
@@ -127,6 +134,49 @@ jobs:
           Copy-Item docs/* "$dist/docs" -Recurse
           Get-ChildItem -Recurse $dist | Format-Table FullName, Length
 
+      # The CUDA add-on: the CUDA build of ONNX Runtime and NVIDIA's libraries
+      # in a cuda\ folder beside the exe. stemmy uses it when an NVIDIA GPU
+      # is present; it is a separate download because it is large.
+      - name: Assemble the CUDA add-on
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/$env:ORT_VERSION/microsoft.ml.onnxruntime.gpu.windows.$env:ORT_VERSION.nupkg" -OutFile deps/ortgpu.zip
+          Expand-Archive deps/ortgpu.zip deps/ortgpu
+          python -m pip download --no-deps --only-binary=:all: --platform win_amd64 -d deps/nvwheels $env:NV_WHEELS.Split(' ')
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem deps/nvwheels/*.whl | ForEach-Object { python -m zipfile -e $_.FullName deps/nv }
+          $cuda = "dist-cuda/cuda"
+          New-Item -ItemType Directory -Force $cuda, "$cuda/licenses" | Out-Null
+          $native = "deps/ortgpu/runtimes/win-x64/native"
+          Copy-Item "$native/onnxruntime.dll", "$native/onnxruntime_providers_shared.dll", "$native/onnxruntime_providers_cuda.dll" $cuda
+          Get-ChildItem deps/nv/nvidia/*/bin/*.dll | Where-Object { $_.Name -notmatch '^(nvblas|cufftw)' } | Copy-Item -Destination $cuda
+          Get-ChildItem deps/nv -Directory -Filter "*.dist-info" | ForEach-Object {
+            $lic = Get-ChildItem $_.FullName -Filter "License*" | Select-Object -First 1
+            if ($lic) { Copy-Item $lic.FullName "$cuda/licenses/$($_.Name -replace '-[0-9].*','').txt" }
+          }
+          Copy-Item deps/ortgpu/ThirdPartyNotices.txt "$cuda/licenses/onnxruntime-ThirdPartyNotices.txt"
+          Get-ChildItem $cuda | Format-Table Name, Length
+          # Every DLL the CUDA provider imports must be in the folder.
+          foreach ($need in "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "cufft64_11.dll", "cudnn64_9.dll") {
+            if (-not (Test-Path "$cuda/$need")) { Write-Error "missing $need"; exit 1 }
+          }
+
+      - name: Check the CUDA runtime loads (no NVIDIA GPU here, so CPU only)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # A copy of the distribution with the add-on, the runtime forced to
+          # CUDA: the CPU path must still work, and the CUDA provider's DLLs
+          # must resolve (CI then fails only on "no CUDA device").
+          Copy-Item dist/stemmy -Destination dist-check -Recurse
+          Copy-Item dist-cuda/cuda -Destination dist-check/cuda -Recurse
+          $env:STEMMY_ORT = "cuda"
+          dist-check/stemmy-cli.exe selftest
+          python -c "import wave,struct,math; w=wave.open('cuda_smoke.wav','wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b''.join(struct.pack('<hh',*(int(8000*math.sin(i*0.05)),)*2) for i in range(220500))); w.close()"
+          dist-check/stemmy-cli.exe separate cuda_smoke.wav -o cuda_smoke_out --quality draft --stems vocals,drums
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item dist-check -Recurse -Force
+
       - name: Smoke test the shipped CLI on real models
         shell: pwsh
         run: |
@@ -143,13 +193,27 @@ jobs:
           # Over 2 GB is not allowed in a release asset; the zip of five
           # networks and the app is well under that.
           Compress-Archive -Path dist/stemmy/* -DestinationPath stemmy-windows-x64.zip -CompressionLevel Optimal
-          Get-Item stemmy-windows-x64.zip | Format-Table Name, Length
+          # The add-on unzips into the same folder, adding cuda\.
+          Push-Location dist-cuda
+          7z a -tzip -mx=5 -mmt=on ../stemmy-cuda-addon-x64.zip cuda | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Pop-Location
+          Get-Item stemmy-windows-x64.zip, stemmy-cuda-addon-x64.zip | Format-Table Name, Length
+          foreach ($z in Get-Item *.zip) { if ($z.Length -ge 2GB) { Write-Error "$($z.Name) is over the 2 GB release limit"; exit 1 } }
 
       - uses: actions/upload-artifact@v4
         with:
           name: stemmy-windows-x64
           path: stemmy-windows-x64.zip
           if-no-files-found: error
+          compression-level: 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stemmy-cuda-addon-x64
+          path: stemmy-cuda-addon-x64.zip
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Publish release
         if: >-
@@ -159,7 +223,9 @@ jobs:
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: stemmy ${{ inputs.release_tag || github.ref_name }}
-          files: stemmy-windows-x64.zip
+          files: |
+            stemmy-windows-x64.zip
+            stemmy-cuda-addon-x64.zip
           generate_release_notes: true
 
   # -------------------------------------------------------------------------

@@ -1,12 +1,9 @@
 #include "Demucs.h"
 #include "Json.h"
 
+#include "OrtRuntime.h"
+
 #include <onnxruntime_cxx_api.h>
-#ifdef STEMMY_DIRECTML
-// Exported by the DirectML build of onnxruntime.dll. Declared here rather than
-// through dml_provider_factory.h, which drags in the Windows SDK's DirectML.h.
-extern "C" OrtStatus* ORT_API_CALL OrtSessionOptionsAppendExecutionProvider_DML(OrtSessionOptions* options, int deviceId);
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -105,6 +102,8 @@ void DemucsSpec::inverse(const float* re, const float* im, int T, int length, fl
 
 // One environment for the whole process, as ONNX Runtime recommends.
 static Ort::Env& ortEnv() {
+    const OrtRuntimeInfo& rt = ensureOrtRuntime();
+    if (!rt.loaded) throw std::runtime_error(rt.error.empty() ? "ONNX Runtime not loaded" : rt.error);
     static Ort::Env env{ ORT_LOGGING_LEVEL_WARNING, "stemmy" };
     return env;
 }
@@ -136,28 +135,85 @@ static std::wstring widenPath(const std::string& s) {
 }
 #endif
 
+std::string GpuConfig::label() const {
+    std::string s = cuda ? "CUDA" : "DirectML";
+    std::vector<std::string> parts;
+    if (lowMemory) parts.push_back("low-memory convolutions");
+    if (noMetacommands) parts.push_back("metacommands off");
+    if (noFusion) parts.push_back("graph fusion off");
+    if (level == 1) parts.push_back("basic optimisation");
+    if (level == 2) parts.push_back("no optimisation");
+    for (size_t i = 0; i < parts.size(); ++i) s += (i ? ", " : " (") + parts[i];
+    if (!parts.empty()) s += ")";
+    return s;
+}
+
+std::vector<GpuConfig> gpuCandidates() {
+    const OrtRuntimeInfo& rt = ensureOrtRuntime();
+    std::vector<GpuConfig> c;
+    if (!rt.loaded) return c;
+    if (rt.cuda) {
+        GpuConfig a; a.cuda = true;
+        c.push_back(a);
+        a.lowMemory = true;           // for cards with little memory
+        c.push_back(a);
+        a.level = 2;
+        c.push_back(a);
+    } else if (rt.directml) {
+        // Some drivers compute DirectML's fused or vendor ("metacommand")
+        // kernels wrongly; each switch below routes around one of them.
+        GpuConfig a;
+        c.push_back(a);
+        a.noMetacommands = true;
+        c.push_back(a);
+        a.noMetacommands = false; a.noFusion = true;
+        c.push_back(a);
+        a.noMetacommands = true; a.level = 2;
+        c.push_back(a);
+    }
+    return c;
+}
+
 namespace {
 
-// level: 0 = all optimisations, 1 = basic, 2 = none.
-std::unique_ptr<Ort::Session> makeSession(const std::string& file, bool gpu, int level) {
+// gpu: null for the CPU.
+std::unique_ptr<Ort::Session> makeSession(const std::string& file, const GpuConfig* gpu) {
+    Ort::Env& env = ortEnv();
     Ort::SessionOptions so;
+    const int level = gpu ? gpu->level : 0;
     so.SetGraphOptimizationLevel(level == 0 ? GraphOptimizationLevel::ORT_ENABLE_ALL
                                  : level == 1 ? GraphOptimizationLevel::ORT_ENABLE_BASIC
                                               : GraphOptimizationLevel::ORT_DISABLE_ALL);
     so.SetIntraOpNumThreads(0);
-    if (gpu) {
-#ifdef STEMMY_DIRECTML
+    if (gpu && gpu->cuda) {
+        const OrtApi& api = Ort::GetApi();
+        OrtCUDAProviderOptionsV2* raw = nullptr;
+        Ort::ThrowOnError(api.CreateCUDAProviderOptions(&raw));
+        std::unique_ptr<OrtCUDAProviderOptionsV2, void (*)(OrtCUDAProviderOptionsV2*)> opts(raw, api.ReleaseCUDAProviderOptions);
+        std::vector<const char*> keys = { "device_id", "arena_extend_strategy" };
+        std::vector<const char*> vals = { "0", "kSameAsRequested" };
+        if (gpu->lowMemory) {
+            keys.push_back("cudnn_conv_use_max_workspace"); vals.push_back("0");
+            keys.push_back("cudnn_conv_algo_search"); vals.push_back("HEURISTIC");
+        }
+        Ort::ThrowOnError(api.UpdateCUDAProviderOptions(opts.get(), keys.data(), vals.data(), keys.size()));
+        so.AppendExecutionProvider_CUDA_V2(*opts);
+    } else if (gpu) {
         so.DisableMemPattern();
         so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(so, 0));
-#else
-        throw std::runtime_error("this build has no GPU support");
-#endif
+        if (gpu->noFusion) so.AddConfigEntry("ep.dml.disable_graph_fusion", "1");
+        if (gpu->noMetacommands) {
+            so.AppendExecutionProvider("DML", { { "device_id", "0" }, { "disable_metacommands", "true" } });
+        } else {
+            DmlAppendFn append = directMlAppend();
+            if (!append) throw std::runtime_error("this ONNX Runtime has no DirectML support");
+            Ort::ThrowOnError(static_cast<OrtStatus*>(append(static_cast<OrtSessionOptions*>(so), 0)));
+        }
     }
 #ifdef _WIN32
-    return std::make_unique<Ort::Session>(ortEnv(), widenPath(file).c_str(), so);
+    return std::make_unique<Ort::Session>(env, widenPath(file).c_str(), so);
 #else
-    return std::make_unique<Ort::Session>(ortEnv(), file.c_str(), so);
+    return std::make_unique<Ort::Session>(env, file.c_str(), so);
 #endif
 }
 
@@ -206,15 +262,67 @@ bool runSession(Ort::Session& session, const DemucsSpec& specT, const ModelInfo&
     return true;
 }
 
-// Whether a GPU session reproduces the CPU, remembered per model file so the
-// analysis pass and the separation do not both pay for the check.
-struct GpuVerdict { int level = -1; double error = -1; std::string reason; };
+// Whether a GPU configuration reproduces the CPU, per model file. Kept in
+// memory so the analysis pass and the separation do not both pay for the
+// check, and on disk so the next start does not either. The key names the
+// runtime, the GPU and the model file's size and date, so changing any of
+// them checks again.
+struct GpuVerdict { int config = -1; double error = -1; std::string reason; };
 std::mutex verdictMutex;
 std::map<std::string, GpuVerdict> verdicts;
+bool verdictsLoaded = false;
 
 constexpr double kGpuTolerance = 0.02;
 
+std::string verdictKey(const ModelInfo& info) {
+    const OrtRuntimeInfo& rt = ensureOrtRuntime();
+    return "v2|" + rt.path + "|" + rt.nvidiaGpu + "|" + std::to_string(rt.cudaDriverVersion) + "|"
+         + info.file + "|" + fileSignature(info.file);
+}
+
+void loadVerdictsLocked() {
+    if (verdictsLoaded) return;
+    verdictsLoaded = true;
+    const std::string path = gpuCheckCachePath();
+    std::string text;
+    JsonValue root;
+    if (path.empty() || !readTextFile(path, text) || !parseJson(text, root)) return;
+    for (const auto& [key, v] : root.object) {
+        GpuVerdict g;
+        g.config = static_cast<int>(v.numOr("config", -1));
+        g.error = v.numOr("error", -1);
+        g.reason = v.strOr("reason", "");
+        verdicts[key] = g;
+    }
+}
+
+void saveVerdictsLocked() {
+    const std::string path = gpuCheckCachePath();
+    if (path.empty()) return;
+    JsonWriter w;
+    w.beginObject();
+    for (const auto& [key, g] : verdicts) {
+        w.key(key).beginObject();
+        w.field("config", g.config).field("error", g.error).field("reason", g.reason);
+        w.endObject();
+    }
+    w.endObject();
+    makeDirectories(parentPath(path));
+    writeTextFile(path, w.str());
+}
+
+double secondsSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
 } // namespace
+
+void forgetGpuChecks() {
+    std::lock_guard<std::mutex> lock(verdictMutex);
+    loadVerdictsLocked();
+    verdicts.clear();
+    saveVerdictsLocked();
+}
 
 std::vector<float> demucsTestSegment(int L) {
     std::vector<float> x(2 * static_cast<size_t>(L));
@@ -258,56 +366,72 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
     info_ = info;
     onGpu_ = false;
     note_.clear();
+    deviceLabel_ = "CPU";
     impl_->session.reset();
     std::string gpuError;
     if (device != Device::Cpu) {
+        const std::vector<GpuConfig> candidates = gpuCandidates();
         GpuVerdict verdict;
-        bool known = false;
-        {
-            std::lock_guard<std::mutex> lock(verdictMutex);
-            auto it = verdicts.find(info.file);
-            if (it != verdicts.end()) { verdict = it->second; known = true; }
-        }
-        if (!known && !validate) verdict.level = 0;
-        if (!known && validate) {
-            // Reference on the CPU, then the GPU at decreasing optimisation
-            // until one agrees. DirectML drivers have been known to get some
-            // fused kernels wrong; the result of that is noise, not music.
-            std::vector<float> ref, got;
-            const std::vector<float> seg = demucsTestSegment(info.segment);
-            try {
-                auto cpu = makeSession(info.file, false, 0);
-                if (!runSession(*cpu, spec_, info, seg.data(), seg.data() + info.segment, ref, err)) return false;
-            } catch (const std::exception& e) {
-                if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
-                return false;
-            }
-            for (int level = 0; level < 3 && verdict.level < 0; ++level) {
-                try {
-                    auto gpu = makeSession(info.file, true, level);
-                    std::string runErr;
-                    if (!runSession(*gpu, spec_, info, seg.data(), seg.data() + info.segment, got, &runErr)) {
-                        verdict.reason = runErr;
-                        continue;
-                    }
-                    const double e = relativeError(got, ref);
-                    verdict.error = e;
-                    if (e < kGpuTolerance) verdict.level = level;
-                    else verdict.reason = "GPU output differs from CPU (error " + std::to_string(e) + ")";
-                } catch (const std::exception& e) {
-                    verdict.reason = e.what();
-                    break;   // no GPU at all: no point trying other levels
+        std::unique_ptr<Ort::Session> checked;   // the session that passed, reused
+        if (candidates.empty()) {
+            const OrtRuntimeInfo& rt = ensureOrtRuntime();
+            verdict.reason = rt.loaded ? "this build has no GPU support" : rt.error;
+        } else if (!validate) {
+            verdict.config = 0;
+        } else {
+            const std::string key = verdictKey(info);
+            bool known = false;
+            {
+                std::lock_guard<std::mutex> lock(verdictMutex);
+                loadVerdictsLocked();
+                auto it = verdicts.find(key);
+                if (it != verdicts.end() && it->second.config < static_cast<int>(candidates.size())) {
+                    verdict = it->second;
+                    known = true;
                 }
             }
-            std::lock_guard<std::mutex> lock(verdictMutex);
-            verdicts[info.file] = verdict;
+            if (!known) {
+                // Reference on the CPU, then each GPU configuration until one
+                // agrees. A GPU path that computes wrongly makes noise, not music.
+                std::vector<float> ref, got;
+                const std::vector<float> seg = demucsTestSegment(info.segment);
+                try {
+                    auto cpu = makeSession(info.file, nullptr);
+                    if (!runSession(*cpu, spec_, info, seg.data(), seg.data() + info.segment, ref, err)) return false;
+                } catch (const std::exception& e) {
+                    if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
+                    return false;
+                }
+                for (size_t i = 0; i < candidates.size() && verdict.config < 0; ++i) {
+                    try {
+                        auto gpu = makeSession(info.file, &candidates[i]);
+                        std::string runErr;
+                        if (!runSession(*gpu, spec_, info, seg.data(), seg.data() + info.segment, got, &runErr)) {
+                            verdict.reason = candidates[i].label() + ": " + runErr;
+                            continue;
+                        }
+                        const double e = relativeError(got, ref);
+                        verdict.error = e;
+                        if (e < kGpuTolerance) { verdict.config = static_cast<int>(i); checked = std::move(gpu); }
+                        else verdict.reason = candidates[i].label() + " output differs from CPU (error " + std::to_string(e) + ")";
+                    } catch (const std::exception& e) {
+                        verdict.reason = candidates[i].label() + ": " + e.what();
+                    }
+                }
+                if (verdict.config < 0 && candidates.size() > 1)
+                    verdict.reason = "no GPU configuration matched the CPU; last: " + verdict.reason;
+                std::lock_guard<std::mutex> lock(verdictMutex);
+                verdicts[key] = verdict;
+                saveVerdictsLocked();
+            }
         }
-        if (verdict.level >= 0) {
+        if (verdict.config >= 0) {
+            const GpuConfig& cfg = candidates[verdict.config];
             try {
-                impl_->session = makeSession(info.file, true, verdict.level);
+                impl_->session = checked ? std::move(checked) : makeSession(info.file, &cfg);
                 onGpu_ = true;
-                note_ = info.name + ": GPU (DirectML)";
-                if (verdict.level > 0) note_ += verdict.level == 1 ? ", basic optimisation" : ", no optimisation";
+                deviceLabel_ = std::string("GPU (") + (cfg.cuda ? "CUDA" : "DirectML") + ")";
+                note_ = info.name + ": GPU, " + cfg.label();
                 if (verdict.error >= 0) note_ += ", verified against CPU";
                 return true;
             } catch (const std::exception& e) {
@@ -318,7 +442,7 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
         if (device == Device::Gpu) { if (err) *err = "GPU unusable: " + gpuError; return false; }
     }
     try {
-        impl_->session = makeSession(info.file, false, 0);
+        impl_->session = makeSession(info.file, nullptr);
         note_ = info.name + ": CPU" + (gpuError.empty() ? std::string() : " (GPU: " + gpuError + ")");
         return true;
     } catch (const std::exception& e) {
@@ -335,31 +459,38 @@ DeviceCheck checkDevices(const ModelInfo& info) {
     std::vector<float> ref, got;
     auto peak = [](const std::vector<float>& v) { float p = 0; for (float x : v) p = std::max(p, std::fabs(x)); return p; };
     try {
-        auto cpu = makeSession(info.file, false, 0);
+        auto cpu = makeSession(info.file, nullptr);
         const auto t0 = std::chrono::steady_clock::now();
-        if (!runSession(*cpu, spec, info, seg.data(), seg.data() + info.segment, ref, &r.gpuError)) return r;
-        r.cpuSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!runSession(*cpu, spec, info, seg.data(), seg.data() + info.segment, ref, &r.cpuError)) return r;
+        r.cpuSeconds = secondsSince(t0);
         r.outputPeakCpu = peak(ref);
     } catch (const std::exception& e) {
-        r.gpuError = std::string("CPU failed: ") + e.what();
+        r.cpuError = e.what();
         return r;
     }
-    for (int level = 0; level < 3; ++level) {
+    for (const GpuConfig& cfg : gpuCandidates()) {
+        GpuAttempt a;
+        a.label = cfg.label();
         try {
-            auto gpu = makeSession(info.file, true, level);
-            r.gpuAvailable = true;
-            const auto t0 = std::chrono::steady_clock::now();
+            auto gpu = makeSession(info.file, &cfg);
             std::string e;
-            if (!runSession(*gpu, spec, info, seg.data(), seg.data() + info.segment, got, &e)) { r.gpuError = e; continue; }
-            if (level == 0) {
-                r.gpuSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                r.outputPeakGpu = peak(got);
+            // The first run includes one-off set-up (kernel selection), so
+            // time the second.
+            if (runSession(*gpu, spec, info, seg.data(), seg.data() + info.segment, got, &e)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (runSession(*gpu, spec, info, seg.data(), seg.data() + info.segment, got, &e)) {
+                    a.seconds = secondsSince(t0);
+                    a.ran = true;
+                    a.error = relativeError(got, ref);
+                    a.peak = peak(got);
+                    a.ok = a.error < kGpuTolerance;
+                }
             }
-            r.relErrorByLevel[level] = relativeError(got, ref);
+            if (!a.ran) a.failure = e;
         } catch (const std::exception& e) {
-            r.gpuError = e.what();
-            break;
+            a.failure = e.what();
         }
+        r.attempts.push_back(a);
     }
     return r;
 }

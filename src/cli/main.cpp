@@ -5,6 +5,7 @@
 #include "engine/Layers.h"
 #include "engine/Midi.h"
 #include "engine/Project.h"
+#include "engine/OrtRuntime.h"
 #include "engine/Separator.h"
 
 #include <cstdio>
@@ -176,30 +177,37 @@ int selfTest(const std::string& modelsDir) {
     std::vector<ModelInfo> models;
     std::string err;
     if (!loadManifest(modelsDir, models, &err)) return fail(err);
+    const OrtRuntimeInfo& rt = ensureOrtRuntime();
+    if (!rt.loaded) return fail(rt.error);
+    std::printf("ONNX Runtime: %s\n", rt.path.c_str());
+    std::printf("  %s build (%s)\n", rt.cuda ? "CUDA" : rt.directml ? "DirectML" : "CPU-only", rt.note.c_str());
+    if (!rt.nvidiaGpu.empty())
+        std::printf("  NVIDIA GPU: %s, driver supports CUDA %d.%d\n", rt.nvidiaGpu.c_str(),
+                    rt.cudaDriverVersion / 1000, (rt.cudaDriverVersion % 1000) / 10);
     std::printf("models in %s\n\n", modelsDir.c_str());
-    int bad = 0;
+    // The app re-checks on its next start rather than trusting old results.
+    forgetGpuChecks();
+    int bad = 0, gpuNets = 0;
     for (const auto& m : models) {
         std::printf("%s\n", m.file.c_str());
         const DeviceCheck r = checkDevices(m);
+        if (!r.cpuError.empty()) { std::printf("  CPU   failed: %s\n\n", r.cpuError.c_str()); ++bad; continue; }
         std::printf("  CPU   %.2f s per segment, output peak %.2f\n", r.cpuSeconds, r.outputPeakCpu);
-        if (!r.gpuAvailable) {
-            std::printf("  GPU   unavailable: %s\n\n", r.gpuError.c_str());
-            continue;
-        }
-        std::printf("  GPU   %.2f s per segment, output peak %.2f\n", r.gpuSeconds, r.outputPeakGpu);
-        const char* names[3] = { "all", "basic", "none" };
+        if (r.attempts.empty()) { std::printf("  GPU   none available in this runtime\n\n"); continue; }
         bool anyGood = false;
-        for (int l = 0; l < 3; ++l) {
-            if (r.relErrorByLevel[l] < 0) continue;
-            const bool ok = r.relErrorByLevel[l] < 0.02;
-            anyGood |= ok;
-            std::printf("  GPU vs CPU, %-5s optimisation: error %.2e  %s\n", names[l], r.relErrorByLevel[l], ok ? "ok" : "WRONG");
+        for (const auto& a : r.attempts) {
+            if (a.ran)
+                std::printf("  GPU   %-58s %.2f s, error %.2e  %s\n", a.label.c_str(), a.seconds, a.error, a.ok ? "ok" : "WRONG");
+            else
+                std::printf("  GPU   %-58s failed: %s\n", a.label.c_str(), a.failure.c_str());
+            anyGood |= a.ok;
         }
-        if (!anyGood) ++bad;
-        std::printf("%s\n", r.gpuError.empty() ? "" : ("  note: " + r.gpuError + "\n").c_str());
+        if (anyGood) ++gpuNets; else ++bad;
+        std::printf("\n");
     }
-    std::printf(bad ? "%d network(s) give wrong results on this GPU; stemmy will use the CPU for them.\n"
-                    : "all good\n", bad);
+    if (bad) std::printf("%d network(s) cannot use the GPU here; stemmy will run them on the CPU.\n", bad);
+    else if (gpuNets) std::printf("all networks run correctly on the GPU\n");
+    else std::printf("all good (CPU only)\n");
     return 0;
 }
 

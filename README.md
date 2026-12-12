@@ -12,8 +12,11 @@ tweaking.
   into sound types (kick-like, snare-like, hat-like, tonal C#3...) you can
   audition, rename and pick.
 - **Six-stem separation** - vocals, drums, bass, guitar, piano, other - with
-  Hybrid Transformer Demucs run through ONNX Runtime on the GPU (DirectML, so
-  any DirectX 12 card works: a GTX 1650 is fine) or the CPU. The default
+  Hybrid Transformer Demucs run through ONNX Runtime on the GPU or the CPU.
+  NVIDIA cards (a GTX 1650 is fine) use CUDA through the optional CUDA
+  add-on; other DirectX 12 cards use DirectML. Every GPU path is checked
+  against the CPU before it is trusted, and the CPU takes over if a driver
+  gets the maths wrong. The default
   ensemble uses the fine-tuned specialist network for each of drums, bass and
   vocals and the six-source network for guitar, piano and other.
 - **Lots of knobs, none of which re-run the models.** The network output is
@@ -67,7 +70,9 @@ Runtime DirectML NuGet package, and models exported with
 - Separation networks: [Demucs](https://github.com/facebookresearch/demucs)
   (Hybrid Transformer Demucs, `htdemucs_6s` and `htdemucs_ft`), MIT licence,
   by Alexandre Défossez, Simon Rouard and Meta AI.
-- Inference: [ONNX Runtime](https://onnxruntime.ai) with DirectML.
+- Inference: [ONNX Runtime](https://onnxruntime.ai) with DirectML, or with
+  CUDA and NVIDIA's CUDA/cuDNN libraries in the CUDA add-on (their licences
+  are in `cuda\licenses`).
 - The renderer, immediate-mode UI, window and WASAPI layers (`src/gfx`,
   `src/ui`, `src/platform`, `src/core`) come from
   [acomposter](https://github.com/fuzzhawk/acomposter).

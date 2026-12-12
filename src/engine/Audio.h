@@ -39,6 +39,8 @@ Audio toStereo(const Audio& in);
 // UTF-8 path helpers that work on Windows and elsewhere.
 bool makeDirectories(const std::string& utf8Path);
 bool fileExists(const std::string& utf8Path);
+// Size and modification time, for noticing that a file changed; empty if absent.
+std::string fileSignature(const std::string& utf8Path);
 std::string joinPath(const std::string& a, const std::string& b);
 std::string fileStem(const std::string& path);
 std::string parentPath(const std::string& path);

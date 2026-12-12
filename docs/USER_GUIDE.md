@@ -47,8 +47,35 @@ fine-tuned network and guitar, piano and other from the six-source network.
 always taken from a network that also separates guitar and piano - a
 four-source "other" still contains them).
 
-**Device**: auto uses the GPU through DirectML and falls back to the CPU.
-The status bar says which ran.
+**Device**: auto uses the GPU and falls back to the CPU. The status bar
+says which ran.
+
+### Getting the GPU to work
+
+There are two GPU paths:
+
+- **CUDA** (NVIDIA cards, e.g. a GTX 1650). Download
+  `stemmy-cuda-addon-x64.zip` as well and unzip it into the stemmy folder,
+  so that a `cuda` folder sits next to `stemmy.exe`. It is a separate
+  download because NVIDIA's libraries are over a gigabyte. It needs an
+  NVIDIA driver from 2023 or later (one that supports CUDA 12). When the
+  folder is there and an NVIDIA GPU answers, stemmy uses it automatically.
+- **DirectML** (any DirectX 12 card). Built in; used when the CUDA add-on is
+  not installed.
+
+The first time each network runs, stemmy runs a short test clip on the CPU
+and on the GPU and compares the results. If the GPU disagrees it tries other
+settings (for DirectML: without vendor "metacommand" kernels, without fused
+operators, without graph optimisation), and if none agree, that network runs
+on the CPU and a yellow note says why. The verdicts are remembered in
+`%LOCALAPPDATA%\stemmy\gpu-check.json`, so later starts skip the test.
+They are re-checked when the driver, the GPU, the runtime or a model file
+changes, and whenever you run `stemmy-cli selftest`.
+
+To see what happens on your machine, open a Command Prompt in the stemmy
+folder and run `stemmy-cli selftest`. It shows which runtime loaded, and for
+every network, the time and the error against the CPU for each GPU
+configuration.
 
 ## Post-processing (Stems tab)
 

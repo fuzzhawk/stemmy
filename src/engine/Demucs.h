@@ -62,6 +62,8 @@ public:
     bool onGpu() const { return onGpu_; }
     // What happened while loading: which device, and why, in one line.
     const std::string& note() const { return note_; }
+    // "CPU", "GPU (CUDA)" or "GPU (DirectML)".
+    const std::string& deviceLabel() const { return deviceLabel_; }
     // in: stereo segment of exactly info().segment samples, planar [2][segment].
     // out: [sources][2][segment].
     bool run(const float* left, const float* right, std::vector<float>& out, std::string* error);
@@ -73,6 +75,7 @@ private:
     DemucsSpec spec_;
     bool onGpu_ = false;
     std::string note_;
+    std::string deviceLabel_ = "CPU";
 };
 
 // A deterministic, music-like test segment (unit variance, as the networks
@@ -83,13 +86,34 @@ double relativeError(const std::vector<float>& a, const std::vector<float>& b);
 
 // Runs one network on the test segment on the CPU and on the GPU at each graph
 // optimisation level, for `stemmy-cli selftest`.
+// One way of running the networks on the GPU. Which kinds exist depends on
+// the ONNX Runtime loaded (see OrtRuntime.h); they are tried in order until
+// one reproduces the CPU.
+struct GpuConfig {
+    bool cuda = false;            // CUDA, else DirectML
+    int level = 0;                // graph optimisation: 0 all, 1 basic, 2 none
+    bool lowMemory = false;       // CUDA: no big convolution workspaces
+    bool noMetacommands = false;  // DirectML: skip vendor kernels
+    bool noFusion = false;        // DirectML: no fused operators
+    std::string label() const;
+};
+std::vector<GpuConfig> gpuCandidates();
+// Drops remembered GPU check results, so the next load checks again.
+void forgetGpuChecks();
+
+struct GpuAttempt {
+    std::string label;
+    bool ran = false, ok = false;
+    double error = -1, seconds = 0;
+    float peak = 0;
+    std::string failure;
+};
 struct DeviceCheck {
     std::string model;
-    bool gpuAvailable = false;
-    std::string gpuError;
-    double cpuSeconds = 0, gpuSeconds = 0;
-    double relErrorByLevel[3] = { -1, -1, -1 };   // optimisation: all, basic, none
-    float outputPeakCpu = 0, outputPeakGpu = 0;
+    std::string cpuError;
+    double cpuSeconds = 0;
+    float outputPeakCpu = 0;
+    std::vector<GpuAttempt> attempts;   // one per GPU configuration
 };
 DeviceCheck checkDevices(const ModelInfo& info);
 
