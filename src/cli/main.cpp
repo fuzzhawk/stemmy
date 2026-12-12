@@ -27,6 +27,7 @@ usage:
   stemmy-cli discover <input> -o <dir> [--from <stem>] [--layers N]
   stemmy-cli extract  <input> -o <dir> --region t0:t1:f0:f1 [--region ...] [--strength p]
   stemmy-cli midi     <input> -o <file.mid> [--from <stem>] [--quantise 0.25]
+  stemmy-cli selftest [--models <dir>]     check every network on CPU and GPU
 
 separation options:
   --stems a,b,c        vocals,drums,bass,guitar,piano,other (default: all six)
@@ -119,6 +120,7 @@ bool separate(Context& c, const Audio& in, FinalStems& out, RawStems* rawOut, st
     RawStems raw;
     if (!runModels(in, c.models, c.sep, raw, consoleProgress(), &err)) return false;
     std::fprintf(stderr, "  ran on %s\n", raw.deviceNote.c_str());
+    for (const auto& n : raw.loadNotes) std::fprintf(stderr, "    %s\n", n.c_str());
     if (c.a.flag("sections") && !c.sep.overrides.empty()) {
         // Preset overrides are templates keyed by section label; map them onto
         // this song's analysed sections.
@@ -170,7 +172,43 @@ Audio pickSource(Context& c, const Audio& in, std::string& err, bool& ok) {
 
 } // namespace
 
+int selfTest(const std::string& modelsDir) {
+    std::vector<ModelInfo> models;
+    std::string err;
+    if (!loadManifest(modelsDir, models, &err)) return fail(err);
+    std::printf("models in %s\n\n", modelsDir.c_str());
+    int bad = 0;
+    for (const auto& m : models) {
+        std::printf("%s\n", m.file.c_str());
+        const DeviceCheck r = checkDevices(m);
+        std::printf("  CPU   %.2f s per segment, output peak %.2f\n", r.cpuSeconds, r.outputPeakCpu);
+        if (!r.gpuAvailable) {
+            std::printf("  GPU   unavailable: %s\n\n", r.gpuError.c_str());
+            continue;
+        }
+        std::printf("  GPU   %.2f s per segment, output peak %.2f\n", r.gpuSeconds, r.outputPeakGpu);
+        const char* names[3] = { "all", "basic", "none" };
+        bool anyGood = false;
+        for (int l = 0; l < 3; ++l) {
+            if (r.relErrorByLevel[l] < 0) continue;
+            const bool ok = r.relErrorByLevel[l] < 0.02;
+            anyGood |= ok;
+            std::printf("  GPU vs CPU, %-5s optimisation: error %.2e  %s\n", names[l], r.relErrorByLevel[l], ok ? "ok" : "WRONG");
+        }
+        if (!anyGood) ++bad;
+        std::printf("%s\n", r.gpuError.empty() ? "" : ("  note: " + r.gpuError + "\n").c_str());
+    }
+    std::printf(bad ? "%d network(s) give wrong results on this GPU; stemmy will use the CPU for them.\n"
+                    : "all good\n", bad);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "selftest") {
+        std::string dir = joinPath(executableDirectory(), "models");
+        for (int i = 2; i + 1 < argc; ++i) if (std::string(argv[i]) == "--models") dir = argv[i + 1];
+        return selfTest(dir);
+    }
     if (argc < 3) { std::fputs(kUsage, stdout); return argc < 2 ? 1 : 0; }
     Context c;
     Args& a = c.a;

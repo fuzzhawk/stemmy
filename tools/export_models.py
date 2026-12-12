@@ -138,8 +138,12 @@ def write_reference(m, out_dir, name):
     sr = m.samplerate
     L = int(Fraction(m.segment) * sr)
     t = torch.arange(L) / sr
-    mix = torch.stack([0.3 * torch.sin(2 * math.pi * 220 * t) + 0.05 * torch.randn(L),
-                       0.3 * torch.sin(2 * math.pi * 330 * t) + 0.05 * torch.randn(L)])[None]
+    g = torch.Generator().manual_seed(0)
+    # Something music-like: a chord with a bass note, and a drum hit every half second.
+    chord = sum(0.15 * torch.sin(2 * math.pi * f * t) for f in (110.0, 277.2, 329.6, 440.0))
+    ph = torch.remainder(t, 0.5)
+    hit = torch.exp(-ph * 30) * (torch.sin(2 * math.pi * 60 * ph) + 0.4 * torch.randn(L, generator=g))
+    mix = torch.stack([chord + hit, 0.8 * chord + hit])[None].float()
     with torch.no_grad():
         out = m(mix)
     np.asarray(mix[0].numpy(), dtype="<f4").tofile(os.path.join(out_dir, name + ".in.f32"))
@@ -151,9 +155,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--random-test", action="store_true")
     ap.add_argument("--models", default="htdemucs_6s,htdemucs_ft")
+    ap.add_argument("--references", action="store_true",
+                    help="also write PyTorch reference outputs to <out>/ref for the parity test")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     manifest = {"version": 1, "models": []}
+    reference_manifest = []
 
     if a.random_test:
         m = build_random_6s()
@@ -173,10 +180,20 @@ def main():
                 file = f"{name}_{i}.onnx" if len(subs) > 1 else f"{name}.onnx"
                 print("exporting", file, flush=True)
                 L, T = export_one(sub, os.path.join(a.out, file))
+                if a.references:
+                    refdir = os.path.join(a.out, "ref")
+                    os.makedirs(refdir, exist_ok=True)
+                    write_reference(sub, refdir, file[:-5])
+                    reference_manifest.append({"name": file[:-5], "file": "../" + file, "sources": sub.sources,
+                                               "segment": L, "frames": T, "samplerate": sub.samplerate,
+                                               "take": sub.sources})
                 take = [s for s, wt in zip(sub.sources, w) if wt > 0]
                 manifest["models"].append({"name": name, "file": file, "sources": sub.sources,
                                            "segment": L, "frames": T,
                                            "samplerate": sub.samplerate, "take": take})
+    if reference_manifest:
+        with open(os.path.join(a.out, "ref", "manifest.json"), "w") as f:
+            json.dump({"version": 1, "models": reference_manifest}, f, indent=2)
     with open(os.path.join(a.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
     print(json.dumps(manifest, indent=2))

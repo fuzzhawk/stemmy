@@ -46,7 +46,7 @@ jobs:
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
           pip install -r tools/requirements.txt
-          python tools/export_models.py --out models --models htdemucs_6s,htdemucs_ft
+          python tools/export_models.py --out models --models htdemucs_6s,htdemucs_ft --references
           python tools/export_models.py --out models/test --random-test
 
       - uses: actions/upload-artifact@v4
@@ -86,7 +86,7 @@ jobs:
         run: >
           cmake -B build -A x64
           -DONNXRUNTIME_ROOT=${{ github.workspace }}/deps/ort
-          -DSTEMMY_TEST_MODELS=${{ github.workspace }}/models/test
+          "-DSTEMMY_TEST_MODELS=${{ github.workspace }}/models/test;${{ github.workspace }}/models/ref"
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -97,9 +97,23 @@ jobs:
           Copy-Item deps/ort/runtimes/win-x64/native/*.dll build/bin/
           Copy-Item deps/dml/bin/x64-win/DirectML.dll build/bin/
 
-      - name: Test
+      - name: Test (CPU, including parity of every real network against PyTorch)
         working-directory: build
-        run: ctest -C Release --output-on-failure
+        run: ctest -C Release --output-on-failure -LE gpu
+
+      # CI machines have no GPU, but DirectML runs on Windows' software
+      # adapter, which is enough to catch a DirectML-specific miscompute. Slow,
+      # and informative rather than gating.
+      - name: Test (DirectML)
+        working-directory: build
+        continue-on-error: true
+        timeout-minutes: 40
+        run: ctest -C Release --output-on-failure -L gpu
+
+      - name: Device self-test
+        continue-on-error: true
+        timeout-minutes: 40
+        run: build/bin/stemmy-cli.exe selftest --models models
 
       - name: Assemble the distribution
         shell: pwsh

@@ -1,6 +1,7 @@
 #include "Separator.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 
 namespace stm {
@@ -115,6 +116,7 @@ bool runModels(const Audio& input, const std::vector<ModelInfo>& models,
         progress(p * span, "loading " + plan[p].model->name);
         if (!net.load(*plan[p].model, device, err)) return false;
         devices.insert(net.onGpu() ? "GPU (DirectML)" : "CPU");
+        out.loadNotes.push_back(net.note());
         std::vector<Audio> res;
         if (!applyNetwork(net, mix, opt, res, progress, p * span, span, err)) return false;
         for (const std::string& stem : plan[p].use) {
@@ -125,6 +127,17 @@ bool runModels(const Audio& input, const std::vector<ModelInfo>& models,
             if (it == sums.end()) sums.emplace(stem, std::move(res[idx]));
             else it->second.mixIn(res[idx]);
             counts[stem]++;
+        }
+    }
+    // Last line of defence: separated stems are never much louder than the
+    // mixture they came from. If they are, the networks produced noise.
+    const float mixPeak = std::max(1e-4f, mix.peak());
+    for (const auto& [stem, a] : sums) {
+        const float p = a.peak() / std::max(1, counts[stem]);
+        if (!std::isfinite(p) || p > 8.0f * mixPeak + 0.5f) {
+            if (err) *err = "the \"" + stem + "\" output is invalid (peak " + std::to_string(p) + " vs mix " + std::to_string(mixPeak)
+                          + ") - a model or GPU driver problem; run stemmy-cli selftest";
+            return false;
         }
     }
     for (const std::string& stem : settings.stems) {

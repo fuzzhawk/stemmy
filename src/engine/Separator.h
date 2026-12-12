@@ -13,6 +13,7 @@ struct RawStems {
     std::vector<Audio> audio;   // model output, stereo, before post-processing
     Audio mix;                  // the stereo mixture at the model rate
     std::string deviceNote;     // "GPU (DirectML)" etc.
+    std::vector<std::string> loadNotes;   // per network: device, and why
     const Audio* find(const std::string& name) const;
 };
 

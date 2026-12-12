@@ -55,9 +55,13 @@ class DemucsNetwork {
 public:
     DemucsNetwork();
     ~DemucsNetwork();
-    bool load(const ModelInfo& info, Device device, std::string* error);
+    // With `validateGpu`, a GPU session is only kept if it reproduces the CPU
+    // result on a test segment (see note()); otherwise the CPU is used.
+    bool load(const ModelInfo& info, Device device, std::string* error, bool validateGpu = true);
     const ModelInfo& info() const { return info_; }
     bool onGpu() const { return onGpu_; }
+    // What happened while loading: which device, and why, in one line.
+    const std::string& note() const { return note_; }
     // in: stereo segment of exactly info().segment samples, planar [2][segment].
     // out: [sources][2][segment].
     bool run(const float* left, const float* right, std::vector<float>& out, std::string* error);
@@ -68,7 +72,26 @@ private:
     ModelInfo info_;
     DemucsSpec spec_;
     bool onGpu_ = false;
+    std::string note_;
 };
+
+// A deterministic, music-like test segment (unit variance, as the networks
+// see it after track normalisation), planar [2][segment].
+std::vector<float> demucsTestSegment(int segment);
+// sqrt(sum (a-b)^2 / sum b^2).
+double relativeError(const std::vector<float>& a, const std::vector<float>& b);
+
+// Runs one network on the test segment on the CPU and on the GPU at each graph
+// optimisation level, for `stemmy-cli selftest`.
+struct DeviceCheck {
+    std::string model;
+    bool gpuAvailable = false;
+    std::string gpuError;
+    double cpuSeconds = 0, gpuSeconds = 0;
+    double relErrorByLevel[3] = { -1, -1, -1 };   // optimisation: all, basic, none
+    float outputPeakCpu = 0, outputPeakGpu = 0;
+};
+DeviceCheck checkDevices(const ModelInfo& info);
 
 struct Progress {
     std::function<void(float fraction, const std::string& stage)> report;

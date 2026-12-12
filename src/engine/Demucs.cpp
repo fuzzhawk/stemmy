@@ -9,8 +9,12 @@ extern "C" OrtStatus* ORT_API_CALL OrtSessionOptionsAppendExecutionProvider_DML(
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <random>
+#include <stdexcept>
 
 namespace stm {
 
@@ -99,8 +103,13 @@ void DemucsSpec::inverse(const float* re, const float* im, int T, int length, fl
 
 // ---------------------------------------------------------------------------
 
+// One environment for the whole process, as ONNX Runtime recommends.
+static Ort::Env& ortEnv() {
+    static Ort::Env env{ ORT_LOGGING_LEVEL_WARNING, "stemmy" };
+    return env;
+}
+
 struct DemucsNetwork::Impl {
-    Ort::Env env{ ORT_LOGGING_LEVEL_WARNING, "stemmy" };
     std::unique_ptr<Ort::Session> session;
 };
 
@@ -127,59 +136,44 @@ static std::wstring widenPath(const std::string& s) {
 }
 #endif
 
-bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err) {
-    info_ = info;
-    onGpu_ = false;
-    auto make = [&](bool gpu) -> bool {
-        Ort::SessionOptions so;
-        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        so.SetIntraOpNumThreads(0);
+namespace {
+
+// level: 0 = all optimisations, 1 = basic, 2 = none.
+std::unique_ptr<Ort::Session> makeSession(const std::string& file, bool gpu, int level) {
+    Ort::SessionOptions so;
+    so.SetGraphOptimizationLevel(level == 0 ? GraphOptimizationLevel::ORT_ENABLE_ALL
+                                 : level == 1 ? GraphOptimizationLevel::ORT_ENABLE_BASIC
+                                              : GraphOptimizationLevel::ORT_DISABLE_ALL);
+    so.SetIntraOpNumThreads(0);
+    if (gpu) {
 #ifdef STEMMY_DIRECTML
-        if (gpu) {
-            so.DisableMemPattern();
-            so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-            Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(so, 0));
-        }
+        so.DisableMemPattern();
+        so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(so, 0));
 #else
-        if (gpu) return false;
+        throw std::runtime_error("this build has no GPU support");
 #endif
+    }
 #ifdef _WIN32
-        impl_->session = std::make_unique<Ort::Session>(impl_->env, widenPath(info.file).c_str(), so);
+    return std::make_unique<Ort::Session>(ortEnv(), widenPath(file).c_str(), so);
 #else
-        impl_->session = std::make_unique<Ort::Session>(impl_->env, info.file.c_str(), so);
+    return std::make_unique<Ort::Session>(ortEnv(), file.c_str(), so);
 #endif
-        return true;
-    };
-    std::string gpuError;
-    if (device != Device::Cpu) {
-        try {
-            if (make(true)) { onGpu_ = true; return true; }
-            gpuError = "this build has no GPU support";
-        } catch (const std::exception& e) {
-            gpuError = e.what();
-        }
-        if (device == Device::Gpu) { if (err) *err = "GPU unavailable: " + gpuError; return false; }
-    }
-    try {
-        make(false);
-        return true;
-    } catch (const std::exception& e) {
-        if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
-        return false;
-    }
 }
 
-bool DemucsNetwork::run(const float* left, const float* right, std::vector<float>& out, std::string* err) {
-    const int L = info_.segment, T = spec_.frames(L), F = DemucsSpec::kBins;
-    const int S = static_cast<int>(info_.sources.size());
+// Runs the graph: mix [1,2,L] and spec [1,4,F,T] in, waveform sources out.
+bool runSession(Ort::Session& session, const DemucsSpec& specT, const ModelInfo& info,
+                const float* left, const float* right, std::vector<float>& out, std::string* err) {
+    const int L = info.segment, T = specT.frames(L), F = DemucsSpec::kBins;
+    const int S = static_cast<int>(info.sources.size());
     std::vector<float> mix(2 * static_cast<size_t>(L));
     std::copy(left, left + L, mix.begin());
     std::copy(right, right + L, mix.begin() + L);
     std::vector<float> spec(4 * static_cast<size_t>(F) * T);
     const size_t plane = static_cast<size_t>(F) * T;
-    spec_.forward(left, L, spec.data(), spec.data() + plane);
-    spec_.forward(right, L, spec.data() + 2 * plane, spec.data() + 3 * plane);
-
+    // Channel order is the one view_as_real/permute produces: L.re, L.im, R.re, R.im.
+    specT.forward(left, L, spec.data(), spec.data() + plane);
+    specT.forward(right, L, spec.data() + 2 * plane, spec.data() + 3 * plane);
     try {
         Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         const int64_t mixShape[3] = { 1, 2, L };
@@ -190,7 +184,7 @@ bool DemucsNetwork::run(const float* left, const float* right, std::vector<float
         };
         const char* inNames[2] = { "mix", "spec" };
         const char* outNames[2] = { "freq", "time" };
-        auto results = impl_->session->Run(Ort::RunOptions{ nullptr }, inNames, inputs, 2, outNames, 2);
+        auto results = session.Run(Ort::RunOptions{ nullptr }, inNames, inputs, 2, outNames, 2);
         const float* freq = results[0].GetTensorData<float>();   // [1,S,4,F,T]
         const float* time = results[1].GetTensorData<float>();   // [1,S,2,L]
         out.assign(static_cast<size_t>(S) * 2 * L, 0.0f);
@@ -199,7 +193,7 @@ bool DemucsNetwork::run(const float* left, const float* right, std::vector<float
             for (int c = 0; c < 2; ++c) {
                 const float* re = freq + ((static_cast<size_t>(s) * 4 + c * 2) * plane);
                 const float* im = re + plane;
-                spec_.inverse(re, im, T, L, wave.data());
+                specT.inverse(re, im, T, L, wave.data());
                 const float* tb = time + (static_cast<size_t>(s) * 2 + c) * L;
                 float* dst = out.data() + (static_cast<size_t>(s) * 2 + c) * L;
                 for (int i = 0; i < L; ++i) dst[i] = wave[i] + tb[i];
@@ -209,6 +203,177 @@ bool DemucsNetwork::run(const float* left, const float* right, std::vector<float
         if (err) *err = std::string("inference failed: ") + e.what();
         return false;
     }
+    return true;
+}
+
+// Whether a GPU session reproduces the CPU, remembered per model file so the
+// analysis pass and the separation do not both pay for the check.
+struct GpuVerdict { int level = -1; double error = -1; std::string reason; };
+std::mutex verdictMutex;
+std::map<std::string, GpuVerdict> verdicts;
+
+constexpr double kGpuTolerance = 0.02;
+
+} // namespace
+
+std::vector<float> demucsTestSegment(int L) {
+    std::vector<float> x(2 * static_cast<size_t>(L));
+    std::mt19937 rng(20261212);
+    std::normal_distribution<float> noise(0.0f, 1.0f);
+    const double sr = 44100.0;
+    const double chord[4] = { 110.0, 220.0 * 1.2599, 220.0 * 1.4983, 440.0 };
+    for (int i = 0; i < L; ++i) {
+        const double t = i / sr;
+        double v = 0;
+        for (int k = 0; k < 4; ++k) v += 0.25 * std::sin(2 * kPi * chord[k] * t) * (0.6 + 0.4 * std::sin(2 * kPi * (0.3 + k * 0.1) * t));
+        // A drum-ish burst every half second.
+        const double ph = std::fmod(t, 0.5);
+        const double hit = std::exp(-ph * 30.0) * (std::sin(2 * kPi * 60.0 * ph) + 0.5 * noise(rng));
+        x[i] = static_cast<float>(v + hit + 0.05 * noise(rng));
+        x[static_cast<size_t>(L) + i] = static_cast<float>(0.8 * v + hit + 0.05 * noise(rng));
+    }
+    // Unit variance, as the networks see a track after normalisation.
+    double m = 0, q = 0;
+    for (float v : x) m += v;
+    m /= x.size();
+    for (float v : x) q += (v - m) * (v - m);
+    const double sd = std::sqrt(q / x.size()) + 1e-9;
+    for (float& v : x) v = static_cast<float>((v - m) / sd);
+    return x;
+}
+
+double relativeError(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return 1e9;
+    double num = 0, den = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i])) return 1e9;
+        const double d = double(a[i]) - b[i];
+        num += d * d;
+        den += double(b[i]) * b[i];
+    }
+    return std::sqrt(num / (den + 1e-20));
+}
+
+bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err, bool validate) {
+    info_ = info;
+    onGpu_ = false;
+    note_.clear();
+    impl_->session.reset();
+    std::string gpuError;
+    if (device != Device::Cpu) {
+        GpuVerdict verdict;
+        bool known = false;
+        {
+            std::lock_guard<std::mutex> lock(verdictMutex);
+            auto it = verdicts.find(info.file);
+            if (it != verdicts.end()) { verdict = it->second; known = true; }
+        }
+        if (!known && !validate) verdict.level = 0;
+        if (!known && validate) {
+            // Reference on the CPU, then the GPU at decreasing optimisation
+            // until one agrees. DirectML drivers have been known to get some
+            // fused kernels wrong; the result of that is noise, not music.
+            std::vector<float> ref, got;
+            const std::vector<float> seg = demucsTestSegment(info.segment);
+            try {
+                auto cpu = makeSession(info.file, false, 0);
+                if (!runSession(*cpu, spec_, info, seg.data(), seg.data() + info.segment, ref, err)) return false;
+            } catch (const std::exception& e) {
+                if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
+                return false;
+            }
+            for (int level = 0; level < 3 && verdict.level < 0; ++level) {
+                try {
+                    auto gpu = makeSession(info.file, true, level);
+                    std::string runErr;
+                    if (!runSession(*gpu, spec_, info, seg.data(), seg.data() + info.segment, got, &runErr)) {
+                        verdict.reason = runErr;
+                        continue;
+                    }
+                    const double e = relativeError(got, ref);
+                    verdict.error = e;
+                    if (e < kGpuTolerance) verdict.level = level;
+                    else verdict.reason = "GPU output differs from CPU (error " + std::to_string(e) + ")";
+                } catch (const std::exception& e) {
+                    verdict.reason = e.what();
+                    break;   // no GPU at all: no point trying other levels
+                }
+            }
+            std::lock_guard<std::mutex> lock(verdictMutex);
+            verdicts[info.file] = verdict;
+        }
+        if (verdict.level >= 0) {
+            try {
+                impl_->session = makeSession(info.file, true, verdict.level);
+                onGpu_ = true;
+                note_ = info.name + ": GPU (DirectML)";
+                if (verdict.level > 0) note_ += verdict.level == 1 ? ", basic optimisation" : ", no optimisation";
+                if (verdict.error >= 0) note_ += ", verified against CPU";
+                return true;
+            } catch (const std::exception& e) {
+                verdict.reason = e.what();
+            }
+        }
+        gpuError = verdict.reason.empty() ? "unavailable" : verdict.reason;
+        if (device == Device::Gpu) { if (err) *err = "GPU unusable: " + gpuError; return false; }
+    }
+    try {
+        impl_->session = makeSession(info.file, false, 0);
+        note_ = info.name + ": CPU" + (gpuError.empty() ? std::string() : " (GPU: " + gpuError + ")");
+        return true;
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
+        return false;
+    }
+}
+
+DeviceCheck checkDevices(const ModelInfo& info) {
+    DeviceCheck r;
+    r.model = info.name + " (" + info.file + ")";
+    DemucsSpec spec;
+    const std::vector<float> seg = demucsTestSegment(info.segment);
+    std::vector<float> ref, got;
+    auto peak = [](const std::vector<float>& v) { float p = 0; for (float x : v) p = std::max(p, std::fabs(x)); return p; };
+    try {
+        auto cpu = makeSession(info.file, false, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!runSession(*cpu, spec, info, seg.data(), seg.data() + info.segment, ref, &r.gpuError)) return r;
+        r.cpuSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        r.outputPeakCpu = peak(ref);
+    } catch (const std::exception& e) {
+        r.gpuError = std::string("CPU failed: ") + e.what();
+        return r;
+    }
+    for (int level = 0; level < 3; ++level) {
+        try {
+            auto gpu = makeSession(info.file, true, level);
+            r.gpuAvailable = true;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string e;
+            if (!runSession(*gpu, spec, info, seg.data(), seg.data() + info.segment, got, &e)) { r.gpuError = e; continue; }
+            if (level == 0) {
+                r.gpuSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                r.outputPeakGpu = peak(got);
+            }
+            r.relErrorByLevel[level] = relativeError(got, ref);
+        } catch (const std::exception& e) {
+            r.gpuError = e.what();
+            break;
+        }
+    }
+    return r;
+}
+
+bool DemucsNetwork::run(const float* left, const float* right, std::vector<float>& out, std::string* err) {
+    if (!impl_->session) { if (err) *err = "network not loaded"; return false; }
+    if (!runSession(*impl_->session, spec_, info_, left, right, out, err)) return false;
+    // A network fed a unit-variance segment does not answer with values in the
+    // hundreds; when it does, the result is noise and must not reach a file.
+    for (float v : out)
+        if (!std::isfinite(v) || std::fabs(v) > 1000.0f) {
+            if (err) *err = info_.name + (onGpu_ ? " on the GPU" : "") + " produced invalid output; try device: CPU";
+            return false;
+        }
     return true;
 }
 
