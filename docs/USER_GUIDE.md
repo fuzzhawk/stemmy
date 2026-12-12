@@ -64,10 +64,11 @@ There are two GPU paths:
   not installed.
 
 The first time each network runs, stemmy runs a short test clip on the CPU
-and on the GPU and compares the results. If the GPU disagrees it tries other
-settings (for DirectML: without vendor "metacommand" kernels, without fused
-operators, without graph optimisation), and if none agree, that network runs
-on the CPU and a yellow note says why. The verdicts are remembered in
+and on the GPU with several settings (graph optimisation levels; for
+DirectML also without vendor "metacommand" kernels or fused operators). A
+setting is only used if its result matches the CPU, and of those the fastest
+wins. If none match, or the GPU is slower than the CPU, that network runs on
+the CPU and a yellow note says why. The verdicts are remembered in
 `%LOCALAPPDATA%\stemmy\gpu-check.json`, so later starts skip the test.
 They are re-checked when the driver, the GPU, the runtime or a model file
 changes, and whenever you run `stemmy-cli selftest`.

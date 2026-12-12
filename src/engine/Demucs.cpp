@@ -6,12 +6,15 @@
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <thread>
 
 namespace stm {
 
@@ -104,7 +107,9 @@ void DemucsSpec::inverse(const float* re, const float* im, int T, int length, fl
 static Ort::Env& ortEnv() {
     const OrtRuntimeInfo& rt = ensureOrtRuntime();
     if (!rt.loaded) throw std::runtime_error(rt.error.empty() ? "ONNX Runtime not loaded" : rt.error);
-    static Ort::Env env{ ORT_LOGGING_LEVEL_WARNING, "stemmy" };
+    // Errors only: its warnings (CPU fallbacks for shape ops, memcpy nodes)
+    // are expected here and would only alarm.
+    static Ort::Env env{ ORT_LOGGING_LEVEL_ERROR, "stemmy" };
     return env;
 }
 
@@ -153,11 +158,15 @@ std::vector<GpuConfig> gpuCandidates() {
     std::vector<GpuConfig> c;
     if (!rt.loaded) return c;
     if (rt.cuda) {
+        // Full graph optimisation is not the fastest here: it rewrites parts
+        // of the graph into operators CUDA lacks, which then run on the CPU
+        // with copies either side (a GTX 1650 measured 3.4 s per segment
+        // with it, 0.73 s without). All are timed and the fastest kept.
         GpuConfig a; a.cuda = true;
-        c.push_back(a);
-        a.lowMemory = true;           // for cards with little memory
-        c.push_back(a);
-        a.level = 2;
+        a.level = 2; c.push_back(a);
+        a.level = 1; c.push_back(a);
+        a.level = 0; c.push_back(a);
+        a.level = 2; a.lowMemory = true;   // for cards short of memory
         c.push_back(a);
     } else if (rt.directml) {
         // Some drivers compute DirectML's fused or vendor ("metacommand")
@@ -228,8 +237,11 @@ bool runSession(Ort::Session& session, const DemucsSpec& specT, const ModelInfo&
     std::vector<float> spec(4 * static_cast<size_t>(F) * T);
     const size_t plane = static_cast<size_t>(F) * T;
     // Channel order is the one view_as_real/permute produces: L.re, L.im, R.re, R.im.
-    specT.forward(left, L, spec.data(), spec.data() + plane);
-    specT.forward(right, L, spec.data() + 2 * plane, spec.data() + 3 * plane);
+    {
+        std::thread other([&] { specT.forward(right, L, spec.data() + 2 * plane, spec.data() + 3 * plane); });
+        specT.forward(left, L, spec.data(), spec.data() + plane);
+        other.join();
+    }
     try {
         Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         const int64_t mixShape[3] = { 1, 2, L };
@@ -244,9 +256,13 @@ bool runSession(Ort::Session& session, const DemucsSpec& specT, const ModelInfo&
         const float* freq = results[0].GetTensorData<float>();   // [1,S,4,F,T]
         const float* time = results[1].GetTensorData<float>();   // [1,S,2,L]
         out.assign(static_cast<size_t>(S) * 2 * L, 0.0f);
-        std::vector<float> wave(L);
-        for (int s = 0; s < S; ++s) {
-            for (int c = 0; c < 2; ++c) {
+        // One inverse STFT per source and channel, spread over the cores:
+        // done serially it costs as much as the network itself on a GPU.
+        std::atomic<int> next{ 0 };
+        auto worker = [&] {
+            std::vector<float> wave(L);
+            for (int k = next++; k < S * 2; k = next++) {
+                const int s = k / 2, c = k % 2;
                 const float* re = freq + ((static_cast<size_t>(s) * 4 + c * 2) * plane);
                 const float* im = re + plane;
                 specT.inverse(re, im, T, L, wave.data());
@@ -254,7 +270,12 @@ bool runSession(Ort::Session& session, const DemucsSpec& specT, const ModelInfo&
                 float* dst = out.data() + (static_cast<size_t>(s) * 2 + c) * L;
                 for (int i = 0; i < L; ++i) dst[i] = wave[i] + tb[i];
             }
-        }
+        };
+        const int threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, S * 2);
+        std::vector<std::thread> pool;
+        for (int t = 1; t < threads; ++t) pool.emplace_back(worker);
+        worker();
+        for (auto& t : pool) t.join();
     } catch (const std::exception& e) {
         if (err) *err = std::string("inference failed: ") + e.what();
         return false;
@@ -267,18 +288,22 @@ bool runSession(Ort::Session& session, const DemucsSpec& specT, const ModelInfo&
 // check, and on disk so the next start does not either. The key names the
 // runtime, the GPU and the model file's size and date, so changing any of
 // them checks again.
-struct GpuVerdict { int config = -1; double error = -1; std::string reason; };
+struct GpuVerdict { int config = -1; double error = -1, seconds = 0; std::string reason; };
 std::mutex verdictMutex;
 std::map<std::string, GpuVerdict> verdicts;
 bool verdictsLoaded = false;
 
 constexpr double kGpuTolerance = 0.02;
 
-std::string verdictKey(const ModelInfo& info) {
+std::string runtimeKey() {
     const OrtRuntimeInfo& rt = ensureOrtRuntime();
-    return "v2|" + rt.path + "|" + rt.nvidiaGpu + "|" + std::to_string(rt.cudaDriverVersion) + "|"
-         + info.file + "|" + fileSignature(info.file);
+    return "v3|" + rt.path + "|" + rt.nvidiaGpu + "|" + std::to_string(rt.cudaDriverVersion);
 }
+std::string verdictKey(const ModelInfo& info) {
+    return runtimeKey() + "|" + info.file + "|" + fileSignature(info.file);
+}
+// The configuration that won last on this runtime and GPU.
+std::string preferredKey() { return runtimeKey() + "|preferred"; }
 
 void loadVerdictsLocked() {
     if (verdictsLoaded) return;
@@ -291,6 +316,7 @@ void loadVerdictsLocked() {
         GpuVerdict g;
         g.config = static_cast<int>(v.numOr("config", -1));
         g.error = v.numOr("error", -1);
+        g.seconds = v.numOr("seconds", 0);
         g.reason = v.strOr("reason", "");
         verdicts[key] = g;
     }
@@ -304,7 +330,7 @@ void saveVerdictsLocked() {
     for (const auto& [key, g] : verdicts) {
         if (g.config < 0 && g.error < 0) continue;   // never ran: not a verdict
         w.key(key).beginObject();
-        w.field("config", g.config).field("error", g.error).field("reason", g.reason);
+        w.field("config", g.config).field("error", g.error).field("seconds", g.seconds).field("reason", g.reason);
         w.endObject();
     }
     w.endObject();
@@ -392,42 +418,90 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
                 }
             }
             if (!known) {
-                // Reference on the CPU, then each GPU configuration until one
-                // agrees. A GPU path that computes wrongly makes noise, not music.
+                // Reference on the CPU, then the GPU configurations: each must
+                // agree with the CPU (a GPU path that computes wrongly makes
+                // noise, not music), and the fastest that does is kept.
                 std::vector<float> ref, got;
                 const std::vector<float> seg = demucsTestSegment(info.segment);
+                double cpuSeconds = 0;
                 try {
                     auto cpu = makeSession(info.file, nullptr);
+                    const auto t0 = std::chrono::steady_clock::now();
                     if (!runSession(*cpu, spec_, info, seg.data(), seg.data() + info.segment, ref, err)) return false;
+                    cpuSeconds = secondsSince(t0);
                 } catch (const std::exception& e) {
                     if (err) *err = std::string("could not load ") + info.file + ": " + e.what();
                     return false;
                 }
-                for (size_t i = 0; i < candidates.size() && verdict.config < 0; ++i) {
+                // The networks share one architecture, so the configuration
+                // that won for an earlier one is tried first and, if it still
+                // passes, accepted without timing the rest.
+                int preferred = -1;
+                {
+                    std::lock_guard<std::mutex> lock(verdictMutex);
+                    auto it = verdicts.find(preferredKey());
+                    if (it != verdicts.end()) preferred = it->second.config;
+                }
+                std::vector<int> order;
+                if (preferred >= 0 && preferred < static_cast<int>(candidates.size())) order.push_back(preferred);
+                for (int i = 0; i < static_cast<int>(candidates.size()); ++i) if (i != preferred) order.push_back(i);
+                bool anyRan = false;
+                std::string lastReason;
+                double mismatch = -1;
+                for (int i : order) {
+                    const GpuConfig& cfg = candidates[i];
                     try {
-                        auto gpu = makeSession(info.file, &candidates[i]);
+                        auto gpu = makeSession(info.file, &cfg);
                         std::string runErr;
+                        // First run: correctness, and the one-off kernel set-up.
                         if (!runSession(*gpu, spec_, info, seg.data(), seg.data() + info.segment, got, &runErr)) {
-                            verdict.reason = candidates[i].label() + ": " + runErr;
+                            lastReason = cfg.label() + ": " + runErr;
                             continue;
                         }
+                        anyRan = true;
                         const double e = relativeError(got, ref);
-                        verdict.error = e;
-                        if (e < kGpuTolerance) { verdict.config = static_cast<int>(i); checked = std::move(gpu); }
-                        else verdict.reason = candidates[i].label() + " output differs from CPU (error " + std::to_string(e) + ")";
+                        if (e >= kGpuTolerance) {
+                            mismatch = e;
+                            lastReason = cfg.label() + " output differs from CPU (error " + std::to_string(e) + ")";
+                            continue;
+                        }
+                        const auto t0 = std::chrono::steady_clock::now();
+                        if (!runSession(*gpu, spec_, info, seg.data(), seg.data() + info.segment, got, &runErr)) {
+                            lastReason = cfg.label() + ": " + runErr;
+                            continue;
+                        }
+                        const double secs = secondsSince(t0);
+                        if (verdict.config < 0 || secs < verdict.seconds) {
+                            verdict.config = i;
+                            verdict.error = e;
+                            verdict.seconds = secs;
+                            checked = std::move(gpu);
+                        }
+                        if (i == preferred) break;
                     } catch (const std::exception& e) {
-                        verdict.reason = candidates[i].label() + ": " + e.what();
+                        lastReason = cfg.label() + ": " + e.what();
                     }
                 }
-                if (verdict.config < 0) {
-                    // Strip ONNX Runtime's trailing newlines from the reason.
-                    while (!verdict.reason.empty() && (verdict.reason.back() == '\n' || verdict.reason.back() == '\r'))
-                        verdict.reason.pop_back();
-                    if (verdict.error >= 0) verdict.reason = "no GPU setting matched the CPU (" + verdict.reason + ")";
-                    else verdict.reason = "the GPU could not start (" + verdict.reason + ")";
+                while (!lastReason.empty() && (lastReason.back() == '\n' || lastReason.back() == '\r')) lastReason.pop_back();
+                if (verdict.config >= 0 && verdict.seconds > cpuSeconds) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "the GPU is slower than the CPU here (%.2f s vs %.2f s per segment)",
+                                  verdict.seconds, cpuSeconds);
+                    verdict.reason = buf;
+                    verdict.config = -1;
+                    checked.reset();
+                } else if (verdict.config < 0) {
+                    verdict.error = anyRan ? mismatch : -1;
+                    verdict.reason = (anyRan ? "no GPU setting matched the CPU (" : "the GPU could not start (") + lastReason + ")";
                 }
                 std::lock_guard<std::mutex> lock(verdictMutex);
                 verdicts[key] = verdict;
+                if (verdict.config >= 0 && verdict.config != preferred) {
+                    GpuVerdict p;
+                    p.config = verdict.config;
+                    p.error = 0;
+                    verdicts[preferredKey()] = p;
+                }
                 // Only a real comparison goes to disk: a GPU that merely could
                 // not start (memory taken by another program, say) is tried
                 // again next time.
@@ -441,7 +515,11 @@ bool DemucsNetwork::load(const ModelInfo& info, Device device, std::string* err,
                 onGpu_ = true;
                 deviceLabel_ = std::string("GPU (") + (cfg.cuda ? "CUDA" : "DirectML") + ")";
                 note_ = fileStem(info.file) + ": GPU, " + cfg.label();
-                if (verdict.error >= 0) note_ += ", verified against CPU";
+                if (verdict.seconds > 0) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof buf, ", %.2f s per segment", verdict.seconds);
+                    note_ += buf;
+                }
                 return true;
             } catch (const std::exception& e) {
                 verdict.reason = e.what();

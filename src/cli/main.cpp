@@ -195,12 +195,21 @@ int selfTest(const std::string& modelsDir) {
         std::printf("  CPU   %.2f s per segment, output peak %.2f\n", r.cpuSeconds, r.outputPeakCpu);
         if (r.attempts.empty()) { std::printf("  GPU   none available in this runtime\n\n"); continue; }
         bool anyGood = false;
-        for (const auto& a : r.attempts) {
+        int fastest = -1;
+        for (size_t i = 0; i < r.attempts.size(); ++i)
+            if (r.attempts[i].ok && (fastest < 0 || r.attempts[i].seconds < r.attempts[fastest].seconds)) fastest = static_cast<int>(i);
+        for (size_t i = 0; i < r.attempts.size(); ++i) {
+            const auto& a = r.attempts[i];
             if (a.ran)
-                std::printf("  GPU   %-58s %.2f s, error %.2e  %s\n", a.label.c_str(), a.seconds, a.error, a.ok ? "ok" : "WRONG");
+                std::printf("  GPU   %-58s %.2f s, error %.2e  %s\n", a.label.c_str(), a.seconds, a.error,
+                            !a.ok ? "WRONG" : static_cast<int>(i) == fastest ? "ok  <- used" : "ok");
             else
                 std::printf("  GPU   %-58s failed: %s\n", a.label.c_str(), a.failure.c_str());
             anyGood |= a.ok;
+        }
+        if (fastest >= 0 && r.attempts[fastest].seconds > r.cpuSeconds) {
+            std::printf("  (the GPU is slower than the CPU for this network, so the CPU is used)\n");
+            anyGood = false;
         }
         if (anyGood) ++gpuNets; else ++bad;
         std::printf("\n");
